@@ -870,58 +870,111 @@ function hlHtml(html,toks){
   var re=new RegExp('('+parts.join('|')+')','gi');
   return html.split(/(<[^>]+>)/).map(function(seg){return seg.charAt(0)==='<'?seg:seg.replace(re,'<mark>$1</mark>');}).join('');
 }
+// 搜尋用的「統一字形」：臺→台、全形→半形、大小寫、去掉標點空白
+function srNrm(s){
+  return sc(String(s||'')).replace(/[！-～]/g,function(ch){return String.fromCharCode(ch.charCodeAt(0)-65248);})
+    .replace(/臺/g,'台').replace(/[\s　,，。、？?！!：:；;（）()「」『』【】…\.\-~〜/#＃_]/g,'').toLowerCase();
+}
+// 把一個關鍵字展開成「它的同義詞們」（用話術快找的同義詞表 HL_SYN）
+function srExpand(tok){
+  var n=srNrm(tok),alts=[n];
+  if(typeof HL_SYN!=='undefined'){
+    HL_SYN.forEach(function(g){
+      var gn=g.map(srNrm);
+      if(gn.indexOf(n)>=0)gn.forEach(function(w){if(w&&alts.indexOf(w)<0)alts.push(w);});
+    });
+  }
+  return alts;
+}
+// 在某個縣市找：每個關鍵字（或它的同義詞）都要出現
+function srFind(c,toks,exps,q){
+  var hits=[],perTok=toks.map(function(){return 0;});
+  if(!db||!db[c])return{hits:hits,perTok:perTok};
+  db[c].topics.forEach(function(t,ti){
+    var isScript=/話術|流程圖|情境/.test(t.name);
+    t.items.forEach(function(item,ii){
+      var qp=sc(item.q||''),ap=sc(item.a||''),ul=(item.url||'');
+      var qN=srNrm(qp),aN=srNrm(ap+' '+ul),all=qN+' '+aN,dig=digitsOnly(toHalf(qp+' '+ap));
+      var ok=true,score=0;
+      toks.forEach(function(tok,k){
+        var alts=exps[k],hit=false,inQ=0;
+        if(isPhoneTok(tok)){var d=digitsOnly(toHalf(tok));if(d.length>=3&&dig.indexOf(d)>=0){hit=true;if(digitsOnly(toHalf(qp)).indexOf(d)>=0)inQ=10;}}
+        alts.forEach(function(w,j){
+          if(!w)return;
+          if(all.indexOf(w)>=0)hit=true;
+          if(qN.indexOf(w)>=0)inQ=Math.max(inQ,j===0?10:6);   // 原本的字比同義詞加分多
+          score+=Math.min(3,countOcc(aN,w))*(j===0?2:1);
+        });
+        if(hit)perTok[k]++;else ok=false;
+        score+=inQ;
+      });
+      if(!ok)return;
+      if(toks.length>1&&qN.indexOf(srNrm(q))>=0)score+=8;
+      if(isScript)score+=5;
+      hits.push({ti:ti,ii:ii,t:t.name,item:item,qp:qp,ap:ap,score:score,ord:hits.length});
+    });
+  });
+  hits.sort(function(a,b){return b.score-a.score||a.ord-b.ord;});
+  return{hits:hits,perTok:perTok};
+}
+function hitHtml(hit,k,toks){
+  var prev=hit.ap?hit.ap.replace(/\s+/g,' ').substring(0,120):'';
+  return '<div class="hit" id="hit'+k+'">'
+    +'<div class="hit-head" onclick="togHit('+k+')">'
+    +'<div class="hit-meta"><span class="hit-city" style="background:var(--cc)">'+esc(city)+'</span>› '+esc(hit.t)+'<span class="hit-chev" id="hitchev'+k+'">▾</span></div>'
+    +'<div class="hit-q">'+hlHtml(esc(hit.qp),toks)+'</div>'
+    +(prev?'<div class="hit-a" id="hitprev'+k+'">'+hlHtml(esc(prev),toks)+(hit.ap.length>120?'…':'')+'</div>':'')
+    +'</div><div class="hit-body" id="hitbody'+k+'"></div></div>';
+}
 function doSearch(q){
   q=(q||'').trim();
   if(!q){E('srchPanel').style.display='none';E('mainArea').style.display='block';srchHits=[];return;}
   if(!db||!db[city])return;
   E('mainArea').style.display='none';E('srchPanel').style.display='block';
   var toks=q.toLowerCase().split(/[\s　]+/).filter(Boolean);
-  srchToks=toks;
-  var hits=[],perTok=toks.map(function(){return 0;});
-  db[city].topics.forEach(function(t,ti){
-    var isScript=/話術|流程圖|情境/.test(t.name);
-    t.items.forEach(function(item,ii){
-      var qp=sc(item.q||''),ap=sc(item.a||''),ul=(item.url||'');
-      var qL=qp.toLowerCase(),aL=(ap+' '+ul).toLowerCase(),all=qL+' '+aL,dig=digitsOnly(qp+' '+ap);
-      var ok=true;
-      toks.forEach(function(tok,k){if(tokMatch(tok,all,dig))perTok[k]++;else ok=false;});
-      if(!ok)return;
-      var score=0;
-      toks.forEach(function(tok){
-        if(qL.indexOf(tok)>=0)score+=10;
-        else if(isPhoneTok(tok)&&digitsOnly(qp).indexOf(digitsOnly(toHalf(tok)))>=0)score+=10;
-        score+=Math.min(3,countOcc(aL,tok))*2;
-      });
-      if(toks.length>1&&qL.indexOf(q.toLowerCase())>=0)score+=8;
-      if(isScript)score+=5;
-      hits.push({ti:ti,ii:ii,t:t.name,item:item,qp:qp,ap:ap,score:score,ord:hits.length});
-    });
-  });
-  hits.sort(function(a,b){return b.score-a.score||a.ord-b.ord;});
-  srchHits=hits;
-  var tip='<div class="srch-tip">💡 多個關鍵字用空白隔開，例如「幼貓 夜間」；電話號碼有沒有打「-」都可以。按 Enter 打開第一筆，按 Esc 清除。</div>';
-  if(!hits.length){
-    var detail='';
-    if(toks.length>1){
-      detail='<div class="srch-tok">'+toks.map(function(tok,k){return'「'+esc(tok)+'」'+perTok[k]+' 筆';}).join('、')+'</div>'
-        +'<div style="font-size:12px;margin-top:6px">每個關鍵字都要出現才會列出，可以減少關鍵字再試試</div>';
-    }else{
-      detail='<div style="font-size:12px;margin-top:6px">換個說法，或減少字數再試試</div>';
-    }
-    E('srchPanel').innerHTML='<div class="srch-hdr">在【'+esc(city)+'】搜尋</div><div class="no-res">🔍 '+esc(city)+'找不到「'+esc(q)+'」'+detail+'</div>'+tip;
+  var exps=toks.map(srExpand);
+  // 黃底標示：原本的字＋同義詞都標
+  var hlToks=[];toks.forEach(function(t){if(hlToks.indexOf(t)<0)hlToks.push(t);});
+  exps.forEach(function(a){a.forEach(function(w){if(w&&w.length>=1&&hlToks.indexOf(w)<0)hlToks.push(w);});});
+  srchToks=hlToks;
+  var r=srFind(city,toks,exps,q),hits=r.hits,perTok=r.perTok;
+  var synNote=exps.some(function(a){return a.length>1;})
+    ?'<div class="srch-tip">🔁 已自動加入同義詞一起找：'+exps.map(function(a,k){return a.length>1?'「'+esc(toks[k])+'」＝'+a.slice(1,6).map(esc).join('、')+(a.length>6?'…':''):'';}).filter(Boolean).join('；')+'</div>':'';
+  var tip='<div class="srch-tip">💡 多個關鍵字用空白隔開，例如「幼貓 夜間」；台／臺、全形半形、電話有沒有「-」都可以。按 Enter 打開第一筆，按 Esc 清除。</div>';
+  if(hits.length){
+    srchHits=hits;
+    var h='<div class="srch-hdr">在【'+esc(city)+'】搜尋「'+esc(q)+'」，共 '+hits.length+' 筆（越相關排越前面）</div>'+synNote+tip;
+    hits.forEach(function(hit,k){h+=hitHtml(hit,k,hlToks);});
+    E('srchPanel').innerHTML=h;
     return;
   }
-  var h='<div class="srch-hdr">在【'+esc(city)+'】搜尋「'+esc(q)+'」，共 '+hits.length+' 筆（越相關排越前面）</div>'+tip;
-  hits.forEach(function(hit,k){
-    var prev=hit.ap?hit.ap.replace(/\s+/g,' ').substring(0,120):'';
-    h+='<div class="hit" id="hit'+k+'">'
-      +'<div class="hit-head" onclick="togHit('+k+')">'
-      +'<div class="hit-meta"><span class="hit-city" style="background:var(--cc)">'+esc(city)+'</span>› '+esc(hit.t)+'<span class="hit-chev" id="hitchev'+k+'">▾</span></div>'
-      +'<div class="hit-q">'+hlHtml(esc(hit.qp),toks)+'</div>'
-      +(prev?'<div class="hit-a" id="hitprev'+k+'">'+hlHtml(esc(prev),toks)+(hit.ap.length>120?'…':'')+'</div>':'')
-      +'</div><div class="hit-body" id="hitbody'+k+'"></div></div>';
-  });
-  E('srchPanel').innerHTML=h;
+  // ── 找不到：1) 看其他縣市有沒有 2) 列出「可能相關」的題目 ──
+  var other=Object.keys(db).filter(function(c){return c!==city&&db[c]&&db[c].topics;}).map(function(c){return{c:c,n:srFind(c,toks,exps,q).hits.length};}).filter(function(x){return x.n>0;});
+  var otherH=other.length?'<div class="srch-tok" style="margin-top:12px">其他縣市有找到：'+other.map(function(x){return'<button class="copy-btn" style="margin:4px" onclick="switchCity(\''+x.c+'\')">'+esc(x.c)+' '+x.n+' 筆</button>';}).join('')+'</div>':'';
+  var detail='';
+  if(toks.length>1){
+    detail='<div class="srch-tok">'+toks.map(function(tok,k){return'「'+esc(tok)+'」'+perTok[k]+' 筆';}).join('、')+'</div>'
+      +'<div style="font-size:12px;margin-top:6px">每個關鍵字都要出現才會列出，可以減少關鍵字再試試</div>';
+  }
+  var fz=[];
+  if(typeof hlTerms==='function'){
+    var terms=hlTerms(q);
+    db[city].topics.forEach(function(t,ti){t.items.forEach(function(item,ii){
+      var s=hlScore(item,terms);
+      if(s>=3)fz.push({ti:ti,ii:ii,t:t.name,item:item,qp:sc(item.q||''),ap:sc(item.a||''),score:s,ord:fz.length});
+    });});
+    fz.sort(function(a,b){return b.score-a.score||a.ord-b.ord;});
+    fz=fz.slice(0,8);
+  }
+  srchHits=fz;
+  var h2='<div class="srch-hdr">在【'+esc(city)+'】搜尋</div><div class="no-res" style="padding:24px 20px">🔍 '+esc(city)+'沒有完全符合「'+esc(q)+'」的題目'+detail+otherH+'</div>';
+  if(fz.length){
+    h2+='<div class="srch-hdr">🤔 可能是這些（用相近的字找到的）</div>';
+    fz.forEach(function(hit,k){h2+=hitHtml(hit,k,hlToks);});
+  }else if(!other.length){
+    h2+='<div class="srch-tip">換個說法、或減少字數再試試（例如只打「貓」「受傷」）</div>';
+  }
+  E('srchPanel').innerHTML=h2+synNote+tip;
 }
 function togHit(k){
   var hit=srchHits[k];if(!hit)return;
